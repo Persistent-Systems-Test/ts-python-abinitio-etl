@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Ab Initio ETL — Interactive Data Lineage</title>
+  <script src="https://unpkg.com/vis-network@9.1.9/standalone/umd/vis-network.min.js"></script>
+  <style>
+    :root {
+      --bg: #0f1220;
+      --panel: #171a2b;
+      --panel-2: #1f2338;
+      --border: #2c3150;
+      --text: #e6e8f0;
+      --muted: #9aa0bd;
+      --accent: #4f8cff;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+    }
+    header {
+      padding: 12px 18px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+    header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+    header .controls { display: flex; align-items: center; gap: 10px; margin-left: auto; flex-wrap: wrap; }
+    label { font-size: 13px; color: var(--muted); }
+    select, button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover, select:hover { border-color: var(--accent); }
+    main { flex: 1; display: flex; min-height: 0; }
+    #network { flex: 1; min-width: 0; background: radial-gradient(circle at 30% 20%, #14182b, #0f1220); }
+    aside {
+      width: 380px;
+      max-width: 42vw;
+      border-left: 1px solid var(--border);
+      background: var(--panel);
+      overflow-y: auto;
+      padding: 16px;
+    }
+    aside h2 { font-size: 15px; margin: 0 0 4px; }
+    aside .subtitle { color: var(--muted); font-size: 12px; margin-bottom: 14px; }
+    .badge {
+      display: inline-block;
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      margin: 0 6px 6px 0;
+    }
+    .kv { margin: 10px 0; }
+    .kv .k { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+    .kv .v { font-size: 13px; margin-top: 2px; word-break: break-word; }
+    table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 12px; table-layout: fixed; }
+    th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }
+    col.c-target { width: 26%; } col.c-source { width: 22%; } col.c-type { width: 16%; } col.c-trans { width: 26%; } col.c-crit { width: 10%; }
+    th { background: var(--panel-2); color: var(--muted); font-weight: 600; }
+    .crit-High { color: #ff6b6b; font-weight: 600; }
+    .crit-Medium { color: #ffc023; }
+    .crit-Low { color: #7bd88f; }
+    .legend { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 6px; }
+    .legend .item { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+    .legend .swatch { width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgba(255,255,255,.25); }
+    .placeholder { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    ul.cols { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+    code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+    #error { color: #ff6b6b; font-size: 13px; padding: 8px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Ab Initio ETL — Interactive Data Lineage</h1>
+    <div class="controls">
+      <label for="pipeline">Pipeline</label>
+      <select id="pipeline">
+        <option value="all">All pipelines</option>
+        <option value="daily_orders">Daily Orders</option>
+        <option value="customer_cdc">Customer CDC</option>
+      </select>
+      <button id="fit">Fit view</button>
+    </div>
+  </header>
+  <main>
+    <div id="network"></div>
+    <aside id="details">
+      <div id="error"></div>
+      <div id="detail-body"></div>
+    </aside>
+  </main>
+
+  <script>
+    const TYPE_STYLE = {
+      source_table: { color: "#4f8cff", shape: "database" },
+      graph:        { color: "#b98cff", shape: "box" },
+      dataset:      { color: "#5ec8d8", shape: "box" },
+      target_table: { color: "#ffc023", shape: "database" },
+      reject:       { color: "#ff6b6b", shape: "box" },
+      prod_table:   { color: "#7bd88f", shape: "database" },
+      audit_table:  { color: "#d88fd0", shape: "database" },
+    };
+
+    let GRAPH = null;
+    let network = null;
+    let nodesDS = null;
+    let edgesDS = null;
+
+    function esc(s) {
+      return String(s).replace(/[&<>"]/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+    }
+
+    function buildVisData(pipelineFilter) {
+      const nodes = GRAPH.nodes
+        .filter(n => pipelineFilter === "all" || n.pipeline === pipelineFilter)
+        .map(n => {
+          const style = TYPE_STYLE[n.type] || { color: "#888", shape: "box" };
+          return {
+            id: n.id,
+            label: n.label,
+            shape: style.shape,
+            color: {
+              background: style.color,
+              border: "#0f1220",
+              highlight: { background: style.color, border: "#ffffff" },
+            },
+            font: { color: "#0f1220", face: "Segoe UI", size: 13, multi: false },
+            margin: 8,
+          };
+        });
+      const visibleIds = new Set(nodes.map(n => n.id));
+      const edges = GRAPH.edges
+        .filter(e => visibleIds.has(e.source) && visibleIds.has(e.target))
+        .map((e, i) => ({
+          id: "e" + i,
+          from: e.source,
+          to: e.target,
+          label: e.cardinality,
+          arrows: "to",
+          dashes: e.kind === "reject",
+          color: { color: e.kind === "reject" ? "#ff6b6b" : "#5b628a", highlight: "#ffffff" },
+          font: { color: "#9aa0bd", size: 11, strokeWidth: 0, background: "#0f1220" },
+          _meta: e,
+        }));
+      return { nodes, edges };
+    }
+
+    function render(pipelineFilter) {
+      const data = buildVisData(pipelineFilter);
+      nodesDS = new vis.DataSet(data.nodes);
+      edgesDS = new vis.DataSet(data.edges);
+      const options = {
+        layout: {
+          hierarchical: {
+            enabled: true,
+            direction: "LR",
+            sortMethod: "directed",
+            levelSeparation: 220,
+            nodeSpacing: 130,
+          },
+        },
+        physics: { enabled: false },
+        interaction: { hover: true, tooltipDelay: 120, navigationButtons: true, keyboard: true },
+        edges: { smooth: { type: "cubicBezier", forceDirection: "horizontal", roundness: 0.4 } },
+        nodes: { borderWidth: 2, shadow: true },
+      };
+      const container = document.getElementById("network");
+      network = new vis.Network(container, { nodes: nodesDS, edges: edgesDS }, options);
+      network.on("click", params => {
+        if (params.nodes.length) {
+          showNode(params.nodes[0]);
+        } else if (params.edges.length) {
+          const e = edgesDS.get(params.edges[0]);
+          if (e && e._meta) showEdge(e._meta);
+        } else {
+          showPlaceholder();
+        }
+      });
+      network.once("stabilized", () => network.fit());
+    }
+
+    function showPlaceholder() {
+      document.getElementById("detail-body").innerHTML =
+        '<h2>Details</h2><p class="placeholder">Click a <strong>node</strong> to see its metadata, or an <strong>edge</strong> to see the transformation and cardinality. Target tables (e.g. <code>STAGING.ORDERS</code>) show full column-level lineage.</p>' +
+        legendHtml();
+    }
+
+    function legendHtml() {
+      let items = "";
+      for (const [type, label] of Object.entries(GRAPH.node_types)) {
+        const c = (TYPE_STYLE[type] || {}).color || "#888";
+        items += `<div class="item"><span class="swatch" style="background:${c}"></span>${esc(label)}</div>`;
+      }
+      return '<div class="kv"><div class="k">Legend</div><div class="legend">' + items + '</div></div>' +
+        '<div class="kv"><div class="k">Edges</div><div class="v placeholder">Solid = data flow · Dashed red = reject path · Label = cardinality</div></div>';
+    }
+
+    function metaTable(meta) {
+      const rows = [];
+      for (const [k, v] of Object.entries(meta)) {
+        if (k === "column_lineage") continue;
+        let val;
+        if (Array.isArray(v)) val = v.map(esc).join(", ");
+        else val = esc(v);
+        rows.push(`<div class="kv"><div class="k">${esc(k)}</div><div class="v">${val}</div></div>`);
+      }
+      return rows.join("");
+    }
+
+    function columnTable(cols) {
+      let rows = cols.map(c => `
+        <tr>
+          <td><code>${esc(c.target_column)}</code></td>
+          <td>${esc(c.source_column)}<br><span class="placeholder">${esc(c.source_table)}</span></td>
+          <td>${esc(c.type || "")}</td>
+          <td>${esc(c.transformation)}</td>
+          <td class="crit-${esc(c.criticality)}">${esc(c.criticality || "")}</td>
+        </tr>`).join("");
+      return `<table>
+        <colgroup><col class="c-target"><col class="c-source"><col class="c-type"><col class="c-trans"><col class="c-crit"></colgroup>
+        <thead><tr><th>Target col</th><th>Source</th><th>Type</th><th>Transformation</th><th>Crit.</th></tr></thead>
+        <tbody>${rows}</tbody></table>`;
+    }
+
+    function showNode(id) {
+      const n = GRAPH.nodes.find(x => x.id === id);
+      if (!n) return;
+      const p = GRAPH.pipelines[n.pipeline];
+      let html = `<h2>${esc(n.label.replace(/\n/g, " · "))}</h2>`;
+      html += `<div class="subtitle">${esc(GRAPH.node_types[n.type] || n.type)}</div>`;
+      html += `<span class="badge">${esc(p ? p.name : n.pipeline)}</span>`;
+      html += metaTable(n.metadata || {});
+      if (n.metadata && n.metadata.column_lineage) {
+        html += `<div class="kv"><div class="k">Column-level lineage → ${esc(n.label.replace(/\n/g, " "))}</div></div>`;
+        html += columnTable(n.metadata.column_lineage);
+      }
+      document.getElementById("detail-body").innerHTML = html;
+    }
+
+    function showEdge(meta) {
+      const src = GRAPH.nodes.find(x => x.id === meta.source);
+      const tgt = GRAPH.nodes.find(x => x.id === meta.target);
+      let html = `<h2>${esc(src ? src.label.replace(/\n/g," ") : meta.source)} → ${esc(tgt ? tgt.label.replace(/\n/g," ") : meta.target)}</h2>`;
+      html += `<div class="subtitle">${meta.kind === "reject" ? "Reject path" : "Data flow"}</div>`;
+      html += `<div class="kv"><div class="k">Cardinality</div><div class="v">${esc(meta.cardinality)}</div></div>`;
+      html += `<div class="kv"><div class="k">Transformation</div><div class="v">${esc(meta.transformation)}</div></div>`;
+      document.getElementById("detail-body").innerHTML = html;
+    }
+
+    function boot(graph) {
+      GRAPH = graph;
+      render(document.getElementById("pipeline").value);
+      showPlaceholder();
+      document.getElementById("pipeline").addEventListener("change", e => {
+        render(e.target.value);
+        showPlaceholder();
+      });
+      document.getElementById("fit").addEventListener("click", () => network && network.fit());
+    }
+
+    fetch("lineage_graph.json")
+      .then(r => {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return r.json();
+      })
+      .then(boot)
+      .catch(err => {
+        document.getElementById("error").textContent =
+          "Could not load lineage_graph.json (" + err.message +
+          "). Serve this file over HTTP, e.g.  python3 -m http.server  then open http://localhost:8000/lineage/lineage_viz.html";
+      });
+  </script>
+</body>
+</html>
