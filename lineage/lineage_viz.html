@@ -71,8 +71,9 @@
     .kv { margin: 10px 0; }
     .kv .k { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
     .kv .v { font-size: 13px; margin-top: 2px; word-break: break-word; }
-    table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 12px; }
-    th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; }
+    table { border-collapse: collapse; width: 100%; margin-top: 8px; font-size: 12px; table-layout: fixed; }
+    th, td { border: 1px solid var(--border); padding: 6px 8px; text-align: left; vertical-align: top; word-break: break-word; overflow-wrap: anywhere; }
+    col.c-target { width: 26%; } col.c-source { width: 22%; } col.c-type { width: 16%; } col.c-trans { width: 26%; } col.c-crit { width: 10%; }
     th { background: var(--panel-2); color: var(--muted); font-weight: 600; }
     .crit-High { color: #ff6b6b; font-weight: 600; }
     .crit-Medium { color: #ffc023; }
@@ -234,6 +235,7 @@
           <td class="crit-${esc(c.criticality)}">${esc(c.criticality || "")}</td>
         </tr>`).join("");
       return `<table>
+        <colgroup><col class="c-target"><col class="c-source"><col class="c-type"><col class="c-trans"><col class="c-crit"></colgroup>
         <thead><tr><th>Target col</th><th>Source</th><th>Type</th><th>Transformation</th><th>Crit.</th></tr></thead>
         <tbody>${rows}</tbody></table>`;
     }
