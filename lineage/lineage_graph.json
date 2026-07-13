@@ -1,0 +1,562 @@
+{
+  "schema_version": "1.0",
+  "title": "Ab Initio ETL -- End-to-End Data Lineage",
+  "description": "Node/edge lineage for the Daily Orders Pipeline and the Customer CDC Pipeline, derived from the markdown artifacts in lineage/.",
+  "sources": [
+    "lineage/graph_lineage.md",
+    "lineage/column_lineage.md",
+    "lineage/lineage_diagram.md",
+    "lineage/impact_analysis.md",
+    "lineage/ANALYSIS_NOTES.md",
+    "dml/order_items.dml"
+  ],
+  "node_types": {
+    "source_table": "Source table (Oracle)",
+    "graph": "Ab Initio graph / phase (.mp)",
+    "dataset": "Intermediate dataset (flat file)",
+    "target_table": "Target table (Teradata)",
+    "reject": "Reject path",
+    "prod_table": "Production table (Teradata DW)",
+    "audit_table": "Audit table (Teradata)"
+  },
+  "pipelines": {
+    "daily_orders": {
+      "name": "Daily Orders Pipeline",
+      "trigger": "AutoSys job JOB_DAILY_ORDERS_LOAD (daily)",
+      "orchestration": "scripts/run_daily_orders.ksh",
+      "engine": "graphs/parallel_loader.py"
+    },
+    "customer_cdc": {
+      "name": "Customer CDC Pipeline",
+      "trigger": "AutoSys job JOB_CUSTOMER_CDC (every 4 hours)",
+      "orchestration": "scripts/run_customer_cdc.ksh",
+      "engine": "graphs/cdc_processor.py"
+    }
+  },
+  "nodes": [
+    {
+      "id": "ora_orders",
+      "label": "Oracle\nORDER_SYSTEM",
+      "type": "source_table",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "system": "Oracle (ORACLE_PROD)",
+        "role": "Source system",
+        "columns": [
+          "order_id",
+          "item_count",
+          "item_names[]",
+          "item_quantities[]",
+          "order_status"
+        ],
+        "record_source_tag": "ORDER_SYSTEM / ORDER_SYSTEM_DEV"
+      }
+    },
+    {
+      "id": "extract_orders",
+      "label": "Phase 1\nextract_orders.mp",
+      "type": "graph",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "phase": 1,
+        "pset": "orders_extract.pset",
+        "description": "Full snapshot extraction from Oracle ORDER_SYSTEM.",
+        "reads": "SOURCE_PATH /data/dev/raw/orders",
+        "engine": "graphs/parallel_loader.py"
+      }
+    },
+    {
+      "id": "raw_orders",
+      "label": "/data/dev/raw/orders",
+      "type": "dataset",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "kind": "Flat file (extract snapshot)",
+        "description": "Raw full snapshot written by the extract phase."
+      }
+    },
+    {
+      "id": "cdc_orders",
+      "label": "Phase 2\ncdc_orders.mp\n(4 partitions)",
+      "type": "graph",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "phase": 2,
+        "pset": "orders_cdc.pset",
+        "partitions": 4,
+        "description": "Hash-based CDC: MD5 of non-key columns; compares current extract vs previous snapshot; classifies INSERT/UPDATE/DELETE.",
+        "key_columns": [
+          "order_id"
+        ],
+        "engine": "graphs/cdc_processor.py (CDCProcessor)"
+      }
+    },
+    {
+      "id": "delta_orders",
+      "label": "/data/cdc/orders/delta",
+      "type": "dataset",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "kind": "Flat file (delta rows)",
+        "description": "INSERT/UPDATE/DELETE delta rows; unchanged rows filtered out."
+      }
+    },
+    {
+      "id": "load_staging_orders",
+      "label": "Phase 3\nload_staging_orders.mp\n(MERGE)",
+      "type": "graph",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "phase": 3,
+        "pset": "orders_staging.pset",
+        "description": "MERGE deltas into STAGING.ORDERS by order_id.",
+        "load_mode": "MERGE",
+        "dml_file": "dml/order_items.dml",
+        "reject_path": "/data/rejects/orders",
+        "batch_size": 50000,
+        "max_errors": 100,
+        "sla_minutes": 30
+      }
+    },
+    {
+      "id": "stg_orders",
+      "label": "Teradata\nSTAGING.ORDERS",
+      "type": "target_table",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "system": "Teradata (staging)",
+        "dml_file": "dml/order_items.dml",
+        "merge_key": "order_id",
+        "column_lineage": [
+          {
+            "target_column": "order_id",
+            "source_table": "Oracle ORDER_SYSTEM",
+            "source_column": "order_id",
+            "type": "decimal",
+            "transformation": "Passthrough. CDC key column -- used by cdc_orders.mp to match current vs previous snapshot; also the MERGE join key.",
+            "criticality": "High"
+          },
+          {
+            "target_column": "item_count",
+            "source_table": "Oracle ORDER_SYSTEM",
+            "source_column": "item_count",
+            "type": "decimal",
+            "transformation": "Passthrough. Drives the variable-length arrays item_names[] and item_quantities[] (array size = item_count).",
+            "criticality": "High"
+          },
+          {
+            "target_column": "item_names[]",
+            "source_table": "Oracle ORDER_SYSTEM",
+            "source_column": "item_names[]",
+            "type": "string array",
+            "transformation": "Passthrough. Variable-length: array size = item_count.",
+            "criticality": "Medium"
+          },
+          {
+            "target_column": "item_quantities[]",
+            "source_table": "Oracle ORDER_SYSTEM",
+            "source_column": "item_quantities[]",
+            "type": "decimal array",
+            "transformation": "Passthrough. Variable-length: array size = item_count.",
+            "criticality": "Medium"
+          },
+          {
+            "target_column": "order_status",
+            "source_table": "Oracle ORDER_SYSTEM",
+            "source_column": "order_status",
+            "type": "string",
+            "transformation": "Passthrough (terminal field, delimiter \\n).",
+            "criticality": "Low"
+          }
+        ]
+      }
+    },
+    {
+      "id": "rejects_orders",
+      "label": "/data/rejects/orders",
+      "type": "reject",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "kind": "Reject path",
+        "description": "Rows failing validation during the MERGE (REJECT_PATH)."
+      }
+    },
+    {
+      "id": "prod_rollover_orders",
+      "label": "Phase 4\nprod_rollover_orders.mp",
+      "type": "graph",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "phase": 4,
+        "pset": "orders_prod.pset",
+        "description": "Swap/promote staging into production (Teradata DW)."
+      }
+    },
+    {
+      "id": "prod_orders",
+      "label": "Teradata DW\nProduction Orders",
+      "type": "prod_table",
+      "pipeline": "daily_orders",
+      "metadata": {
+        "system": "Teradata DW (production)",
+        "description": "Final production orders table."
+      }
+    },
+    {
+      "id": "ora_customer",
+      "label": "Oracle\nCustomer Source",
+      "type": "source_table",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "system": "Oracle (ORACLE_PROD)",
+        "role": "Source system",
+        "columns": [
+          "customer_id",
+          "name",
+          "address",
+          "phone",
+          "email",
+          "status"
+        ]
+      }
+    },
+    {
+      "id": "snapshot_customer",
+      "label": "Step 1\nsnapshot_customer.mp",
+      "type": "graph",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "step": 1,
+        "pset": "customer_snapshot.pset",
+        "description": "Snapshot current source state.",
+        "engine": "graphs/cdc_processor.py"
+      }
+    },
+    {
+      "id": "curr_snap",
+      "label": "/data/snapshots/\ncustomer/current",
+      "type": "dataset",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "kind": "Snapshot (current)",
+        "description": "Full snapshot of current source state."
+      }
+    },
+    {
+      "id": "prev_snap",
+      "label": "/data/snapshots/\ncustomer/previous",
+      "type": "dataset",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "kind": "Snapshot (previous)",
+        "description": "Prior cycle snapshot for comparison."
+      }
+    },
+    {
+      "id": "cdc_detect_customer",
+      "label": "Step 2\ncdc_detect_customer.mp\n(8 partitions)",
+      "type": "graph",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "step": 2,
+        "pset": "customer_cdc.pset",
+        "partitions": 8,
+        "description": "Row-hash (MD5) comparison of current vs previous snapshot.",
+        "key_columns": [
+          "customer_id"
+        ],
+        "hash_columns": [
+          "customer_id",
+          "name",
+          "address",
+          "phone",
+          "email",
+          "status"
+        ],
+        "engine": "graphs/cdc_processor.py (CDCProcessor)"
+      }
+    },
+    {
+      "id": "cdc_out_customer",
+      "label": "/data/cdc/customer",
+      "type": "dataset",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "kind": "Flat file (delta)",
+        "description": "INSERT/UPDATE/DELETE delta files."
+      }
+    },
+    {
+      "id": "apply_customer",
+      "label": "Step 3\napply_customer_changes.mp",
+      "type": "graph",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "step": 3,
+        "pset": "customer_apply.pset",
+        "description": "Apply INSERT/UPDATE/DELETE deltas to STAGING.CUSTOMER_MASTER."
+      }
+    },
+    {
+      "id": "audit_customer",
+      "label": "Step 4\naudit_customer_changes.mp",
+      "type": "graph",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "step": 4,
+        "pset": "customer_audit.pset",
+        "description": "Write change audit trail with RUN_TIMESTAMP; retained 90 days.",
+        "retention_days": 90
+      }
+    },
+    {
+      "id": "stg_customer",
+      "label": "Teradata\nSTAGING.CUSTOMER_MASTER",
+      "type": "target_table",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "system": "Teradata (staging)",
+        "dml_file": "dml/customer.dml, dml/customer_address.dml",
+        "merge_key": "customer_id",
+        "column_lineage": [
+          {
+            "target_column": "customer_id",
+            "source_table": "Oracle (customer source)",
+            "source_column": "customer_id",
+            "type": "decimal",
+            "transformation": "Passthrough. CDC key (KEY_COLUMNS); join key.",
+            "criticality": "High"
+          },
+          {
+            "target_column": "first_name",
+            "source_table": "Oracle (customer source)",
+            "source_column": "first_name",
+            "type": "string",
+            "transformation": "Passthrough.",
+            "criticality": "Low"
+          },
+          {
+            "target_column": "last_name",
+            "source_table": "Oracle (customer source)",
+            "source_column": "last_name",
+            "type": "string",
+            "transformation": "Passthrough.",
+            "criticality": "Low"
+          },
+          {
+            "target_column": "name",
+            "source_table": "Oracle (customer source)",
+            "source_column": "name",
+            "type": "string",
+            "transformation": "Passthrough. Included in HASH_COLUMNS for CDC.",
+            "criticality": "High"
+          },
+          {
+            "target_column": "email",
+            "source_table": "Oracle (customer source)",
+            "source_column": "email",
+            "type": "string",
+            "transformation": "Passthrough. Included in HASH_COLUMNS for CDC.",
+            "criticality": "Medium"
+          },
+          {
+            "target_column": "phone",
+            "source_table": "Oracle (customer source)",
+            "source_column": "phone",
+            "type": "string",
+            "transformation": "Passthrough. Included in HASH_COLUMNS for CDC.",
+            "criticality": "Medium"
+          },
+          {
+            "target_column": "address.street",
+            "source_table": "Oracle (customer source)",
+            "source_column": "street",
+            "type": "string (nested address_t)",
+            "transformation": "Nested record field. Part of composite address hash column.",
+            "criticality": "Medium"
+          },
+          {
+            "target_column": "address.city",
+            "source_table": "Oracle (customer source)",
+            "source_column": "city",
+            "type": "string (nested address_t)",
+            "transformation": "Nested record field via address_t type.",
+            "criticality": "Medium"
+          },
+          {
+            "target_column": "address.state",
+            "source_table": "Oracle (customer source)",
+            "source_column": "state",
+            "type": "string (nested address_t)",
+            "transformation": "Nested record field via address_t type.",
+            "criticality": "Medium"
+          },
+          {
+            "target_column": "address.zip",
+            "source_table": "Oracle (customer source)",
+            "source_column": "zip",
+            "type": "string (nested address_t)",
+            "transformation": "Nested record field via address_t type.",
+            "criticality": "Medium"
+          }
+        ]
+      }
+    },
+    {
+      "id": "audit_tbl",
+      "label": "Teradata\nAUDIT.CUSTOMER_CHANGES",
+      "type": "audit_table",
+      "pipeline": "customer_cdc",
+      "metadata": {
+        "system": "Teradata (audit)",
+        "description": "Change log: change_type, timestamp, affected key, before/after values. Schema inferred (no committed DML)."
+      }
+    }
+  ],
+  "edges": [
+    {
+      "source": "ora_orders",
+      "target": "extract_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:1",
+      "transformation": "Full snapshot extraction of order_id, item_count, item_names[], item_quantities[], order_status.",
+      "kind": "flow"
+    },
+    {
+      "source": "extract_orders",
+      "target": "raw_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:1",
+      "transformation": "Write raw snapshot.",
+      "kind": "flow"
+    },
+    {
+      "source": "raw_orders",
+      "target": "cdc_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:1",
+      "transformation": "Read current snapshot for CDC.",
+      "kind": "flow"
+    },
+    {
+      "source": "cdc_orders",
+      "target": "delta_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "N:1",
+      "transformation": "Partitioned (4). Emit INSERT/UPDATE/DELETE delta rows.",
+      "kind": "flow"
+    },
+    {
+      "source": "delta_orders",
+      "target": "load_staging_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:1",
+      "transformation": "Read delta rows.",
+      "kind": "flow"
+    },
+    {
+      "source": "load_staging_orders",
+      "target": "stg_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:1",
+      "transformation": "MERGE by order_id (upsert).",
+      "kind": "flow"
+    },
+    {
+      "source": "load_staging_orders",
+      "target": "rejects_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:N",
+      "transformation": "Rows failing validation written to reject path.",
+      "kind": "reject"
+    },
+    {
+      "source": "stg_orders",
+      "target": "prod_rollover_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:1",
+      "transformation": "Read staging for rollover.",
+      "kind": "flow"
+    },
+    {
+      "source": "prod_rollover_orders",
+      "target": "prod_orders",
+      "pipeline": "daily_orders",
+      "cardinality": "1:1",
+      "transformation": "Swap/promote staging to production.",
+      "kind": "flow"
+    },
+    {
+      "source": "ora_customer",
+      "target": "snapshot_customer",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:1",
+      "transformation": "Snapshot of customer_id, name, address, phone, email, status.",
+      "kind": "flow"
+    },
+    {
+      "source": "snapshot_customer",
+      "target": "curr_snap",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:1",
+      "transformation": "Write current snapshot.",
+      "kind": "flow"
+    },
+    {
+      "source": "curr_snap",
+      "target": "cdc_detect_customer",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:1",
+      "transformation": "Read current snapshot.",
+      "kind": "flow"
+    },
+    {
+      "source": "prev_snap",
+      "target": "cdc_detect_customer",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:1",
+      "transformation": "Read previous snapshot for comparison.",
+      "kind": "flow"
+    },
+    {
+      "source": "cdc_detect_customer",
+      "target": "cdc_out_customer",
+      "pipeline": "customer_cdc",
+      "cardinality": "N:1",
+      "transformation": "Partitioned (8). MD5 row-hash comparison -> INSERT/UPDATE/DELETE.",
+      "kind": "flow"
+    },
+    {
+      "source": "cdc_out_customer",
+      "target": "apply_customer",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:1",
+      "transformation": "Read deltas.",
+      "kind": "flow"
+    },
+    {
+      "source": "cdc_out_customer",
+      "target": "audit_customer",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:1",
+      "transformation": "Read deltas for audit.",
+      "kind": "flow"
+    },
+    {
+      "source": "apply_customer",
+      "target": "stg_customer",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:1",
+      "transformation": "Apply deltas (MERGE by customer_id).",
+      "kind": "flow"
+    },
+    {
+      "source": "audit_customer",
+      "target": "audit_tbl",
+      "pipeline": "customer_cdc",
+      "cardinality": "1:N",
+      "transformation": "One audit row per changed column/row (change log + timestamp).",
+      "kind": "flow"
+    }
+  ]
+}
