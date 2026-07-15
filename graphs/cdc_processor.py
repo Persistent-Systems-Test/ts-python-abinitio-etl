@@ -51,16 +51,19 @@ class CDCProcessor:
 
         # Updates: in both, but hash changed
         common_keys = source_keys & target_keys
-        updates = []
+        update_keys = []
         for key in common_keys:
-            src_hash = source_df.loc[key, "_hash"] if not isinstance(source_df.loc[key], pd.DataFrame) else source_df.loc[key, "_hash"].iloc[0]
-            tgt_hash = target_df.loc[key, "_hash"] if not isinstance(target_df.loc[key], pd.DataFrame) else target_df.loc[key, "_hash"].iloc[0]
+            src = source_df.loc[key, "_hash"]
+            tgt = target_df.loc[key, "_hash"]
+            src_hash = src.iloc[0] if isinstance(src, pd.Series) else src
+            tgt_hash = tgt.iloc[0] if isinstance(tgt, pd.Series) else tgt
             if src_hash != tgt_hash:
-                row = source_df.loc[key]
-                if isinstance(row, pd.Series):
-                    updates.append(row.name if isinstance(row.name, tuple) else {self.key_columns[0]: row.name})
-        update_keys = [list(k) if isinstance(k, tuple) else [k] for k in updates]
-        updates_df = source_df.loc[[k[0] if len(k) == 1 else tuple(k) for k in update_keys]].reset_index().drop(columns=["_hash"]) if update_keys else pd.DataFrame()
+                update_keys.append(key)
+        updates_df = (
+            source_df.loc[update_keys].reset_index().drop(columns=["_hash"])
+            if update_keys
+            else pd.DataFrame()
+        )
 
         stats = {
             "inserts": len(inserts),
